@@ -385,7 +385,7 @@ function renderLogs(lines, autoScroll) {
         html += buildLogLine(i + 1, lines[i], '', false);
     }
     dom.logViewer.innerHTML = html || '<div class="empty-hint">No log content to display.</div>';
-    if (autoScroll) dom.logViewer.scrollTop = dom.logViewer.scrollHeight;
+    if (autoScroll) requestAnimationFrame(() => { dom.logViewer.scrollTop = dom.logViewer.scrollHeight; });
     updateLineCount();
 }
 
@@ -455,7 +455,7 @@ function setupEvents() {
                 el.className = 'log-line' + getLevelClass(line);
                 el.innerHTML = `<span class="line-num">${state.currentLogs.length}</span><span class="line-content">${esc(line)}</span>`;
                 dom.logViewer.appendChild(el);
-                dom.logViewer.scrollTop = dom.logViewer.scrollHeight;
+                requestAnimationFrame(() => { dom.logViewer.scrollTop = dom.logViewer.scrollHeight; });
             }
         }
         updateLineCount();
