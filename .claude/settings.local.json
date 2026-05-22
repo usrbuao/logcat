@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go mod *)",
+      "Bash(go build *)",
+      "Bash(npm install *)",
+      "Bash(npm run *)",
+      "Bash(wails build *)"
+    ]
+  }
+}

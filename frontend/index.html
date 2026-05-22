@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+    <title>LogCat - Log Viewer</title>
+</head>
+<body>
+<div id="app">
+    <div id="toast"></div>
+    <!-- Mode tabs -->
+    <div id="mode-tabs">
+        <button id="tab-ssh" class="mode-tab active">SSH</button>
+        <button id="tab-k8s" class="mode-tab">Kubernetes</button>
+    </div>
+
+    <!-- Toolbar -->
+    <div id="toolbar">
+        <!-- SSH mode controls -->
+        <div id="toolbar-ssh" class="toolbar-mode active">
+            <div class="toolbar-section">
+                <span class="toolbar-label">Server</span>
+                <input id="srv-name" placeholder="Name" size="10"/>
+                <input id="srv-ip" placeholder="IP" size="12"/>
+                <input id="srv-port" placeholder="22" size="4" type="number"/>
+                <input id="srv-user" placeholder="User" size="8"/>
+                <input id="srv-pass" placeholder="Password" size="12" type="password"/>
+                <input id="srv-key" placeholder="Key (optional)" size="14"/>
+                <button id="btn-connect" class="btn-primary">Connect</button>
+                <button id="btn-disconnect" class="btn-danger">Disconnect</button>
+            </div>
+            <div class="toolbar-section">
+                <span class="toolbar-label">Path</span>
+                <input id="log-path" placeholder="/var/log/app.log" size="30"/>
+                <input id="log-lines" placeholder="1000" size="5" type="number"/>
+                <button id="btn-load" class="btn-primary">Load</button>
+                <button id="btn-realtime" class="btn-warn">Realtime</button>
+            </div>
+        </div>
+
+        <!-- K8s mode controls -->
+        <div id="toolbar-k8s" class="toolbar-mode">
+            <div class="toolbar-section">
+                <span class="toolbar-label">Namespace</span>
+                <select id="k8s-namespace"><option value="">all namespaces</option></select>
+                <button id="btn-refresh-ns" class="btn-icon" title="Refresh">&#x21bb;</button>
+            </div>
+            <div class="toolbar-section">
+                <span class="toolbar-label">Label / Name</span>
+                <input id="k8s-label" placeholder="app=myapp or pod/my-pod" size="28"/>
+            </div>
+            <div class="toolbar-section">
+                <span class="toolbar-label">Container</span>
+                <input id="k8s-container" placeholder="(all)" size="12"/>
+                <input id="k8s-lines" placeholder="1000" size="5" type="number"/>
+                <button id="btn-k8s-load" class="btn-primary">Load</button>
+                <button id="btn-k8s-realtime" class="btn-warn">Realtime</button>
+            </div>
+        </div>
+
+        <!-- Shared search bar -->
+        <div class="toolbar-section">
+            <span class="toolbar-label">Search</span>
+            <input id="search-input" placeholder="Keyword..." size="16"/>
+            <label class="cb-label"><input id="search-case" type="checkbox"/>Aa</label>
+            <label class="cb-label"><input id="filter-error" type="checkbox" checked/>ERROR</label>
+            <label class="cb-label"><input id="filter-warn" type="checkbox" checked/>WARN</label>
+            <label class="cb-label"><input id="filter-info" type="checkbox" checked/>INFO</label>
+            <button id="btn-clear" class="btn-secondary">Clear</button>
+            <button id="btn-stop" class="btn-danger hidden">Stop</button>
+            <button id="btn-export" class="btn-secondary">Export</button>
+        </div>
+    </div>
+
+    <!-- Main content -->
+    <div id="main">
+        <!-- Sidebar -->
+        <div id="sidebar">
+            <div id="sidebar-ssh">
+                <div class="sidebar-header">
+                    <h3>Servers</h3>
+                    <button id="btn-refresh-servers" class="btn-icon" title="Refresh">&#x21bb;</button>
+                </div>
+                <div id="server-list">
+                    <div class="empty-hint">No saved servers.<br/>Connect to add one.</div>
+                </div>
+            </div>
+            <div id="sidebar-k8s" class="hidden">
+                <div class="sidebar-header">
+                    <h3>Pods</h3>
+                    <button id="btn-refresh-pods" class="btn-icon" title="Refresh">&#x21bb;</button>
+                </div>
+                <div id="pod-list">
+                    <div class="empty-hint">Select namespace and click Refresh<br/>to list pods.</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Log area -->
+        <div id="log-container">
+            <div id="log-status">
+                <span id="status-text">Ready</span>
+                <span id="status-mode"></span>
+                <span id="status-count"></span>
+            </div>
+            <div id="log-viewer">
+                <div class="empty-hint">Kubernetes: select namespace, enter label, click Load.<br/>SSH: connect to a server and enter a log path.</div>
+            </div>
+        </div>
+    </div>
+</div>
+<script src="./src/main.js" type="module"></script>
+</body>
+</html>
