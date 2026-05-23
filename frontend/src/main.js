@@ -8,24 +8,27 @@ import {
 } from '../wailsjs/go/main/App';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 
-// ---- App State ----
+// ---- State ----
 const state = {
-    mode: 'ssh',  // 'ssh' | 'k8s'
+    mode: 'k8s',
     servers: [],
     selectedServer: null,
     connectedServers: new Set(),
     currentLogs: [],
     realtimeActive: false,
+    autoScrollPaused: false,
     searchResults: null,
+    searchMatchIndex: 0,
+    searchMatchElements: [],
+    wrapEnabled: false,
     namespaces: [],
     pods: [],
 };
 
-// ---- DOM refs ----
+// ---- DOM ----
 const $ = (sel) => document.querySelector(sel);
 
 const dom = {
-    // Tabs
     tabSsh: $('#tab-ssh'), tabK8s: $('#tab-k8s'),
     toolbarSsh: $('#toolbar-ssh'), toolbarK8s: $('#toolbar-k8s'),
 
@@ -44,6 +47,8 @@ const dom = {
 
     // Shared
     searchInput: $('#search-input'), searchCase: $('#search-case'),
+    searchNav: $('#search-nav'), searchNavText: $('#search-nav-text'),
+    btnSearchPrev: $('#btn-search-prev'), btnSearchNext: $('#btn-search-next'),
     filterError: $('#filter-error'), filterWarn: $('#filter-warn'), filterInfo: $('#filter-info'),
     btnClear: $('#btn-clear'), btnStop: $('#btn-stop'), btnExport: $('#btn-export'),
 
@@ -53,9 +58,12 @@ const dom = {
     podList: $('#pod-list'),
 
     // Log
-    logViewer: $('#log-viewer'),
-    statusText: $('#status-text'), statusMode: $('#status-mode'), statusCount: $('#status-count'),
+    logViewer: $('#log-viewer'), logContainer: $('#log-container'),
+    statusText: $('#status-text'), statusMode: $('#status-mode'),
+    statusCount: $('#status-count'), btnWrap: $('#btn-wrap'),
     toast: $('#toast'),
+
+    followIndicator: null,
 };
 
 // ---- Mode Switching ----
@@ -75,18 +83,34 @@ function switchMode(mode) {
         setStatus('SSH mode');
         refreshServerList();
     }
+    resetLogView();
+}
+
+function resetLogView() {
+    state.currentLogs = [];
+    state.searchResults = null;
+    state.searchMatchElements = [];
+    state.searchMatchIndex = 0;
+    state.autoScrollPaused = false;
+    dom.logViewer.innerHTML = `<div class="empty-state">
+        <div class="empty-icon">&#9776;</div>
+        <div class="empty-title">No Logs</div>
+        <div class="empty-desc">${state.mode === 'k8s'
+            ? 'Select a namespace, enter a label, and click Load.'
+            : 'Connect to a server and enter a log path.'}</div>
+    </div>`;
+    dom.statusMode.textContent = '';
+    dom.statusCount.textContent = '0 lines';
+    dom.searchNav.classList.add('hidden');
+    hideFollowIndicator();
 }
 
 // ---- K8s: Namespaces & Pods ----
 async function loadNamespaces() {
-    try {
-        state.namespaces = await ListNamespaces();
-    } catch (e) {
-        state.namespaces = [];
-        console.error('kubectl error:', e);
-    }
+    try { state.namespaces = await ListNamespaces(); }
+    catch (e) { state.namespaces = []; console.error('kubectl error:', e); }
     dom.k8sNamespace.innerHTML = '<option value="">all namespaces</option>' +
-        state.namespaces.map(n => `<option value="${n}">${esc(n)}</option>`).join('');
+        state.namespaces.map(n => `<option value="${escHtml(n)}">${escHtml(n)}</option>`).join('');
 }
 
 async function loadPods() {
@@ -95,28 +119,27 @@ async function loadPods() {
     if (!label && !ns) return;
 
     dom.btnRefreshPods.disabled = true;
-    dom.btnRefreshPods.innerHTML = '&#x21bb;';
-    try {
-        state.pods = await ListPods(ns, label);
-    } catch (e) {
-        state.pods = [];
-        console.error(e);
-    }
+    try { state.pods = await ListPods(ns, label); }
+    catch (e) { state.pods = []; console.error(e); }
     renderPodList();
     dom.btnRefreshPods.disabled = false;
 }
 
 function renderPodList() {
     if (state.pods.length === 0) {
-        dom.podList.innerHTML = '<div class="empty-hint">No pods found.</div>';
+        dom.podList.innerHTML = `<div class="empty-state">
+            <div class="empty-icon">&#9635;</div>
+            <div class="empty-title">No Pods Found</div>
+            <div class="empty-desc">Select a namespace and enter a label selector, then click Refresh.</div>
+        </div>`;
         return;
     }
     dom.podList.innerHTML = state.pods.map(p => `
-        <div class="pod-item" data-pod="${p.name}">
-            <span class="pod-status ${p.status}"></span>
-            <span class="pod-name">${esc(p.name)}</span>
-            <div class="pod-detail">
-                ${esc(p.namespace)} | ${p.status} | containers: ${p.containers.join(', ')}
+        <div class="pod-item" data-pod="${escHtml(p.name)}">
+            <span class="pod-status ${escHtml(p.status)}"></span>
+            <div class="pod-info">
+                <div class="pod-name">${escHtml(p.name)}</div>
+                <div class="pod-detail">${escHtml(p.namespace)} &middot; ${escHtml(p.status)} &middot; ${escHtml(p.containers.join(', '))}</div>
             </div>
         </div>
     `).join('');
@@ -125,7 +148,6 @@ function renderPodList() {
         el.onclick = () => {
             const name = el.dataset.pod;
             dom.k8sLabel.value = 'pod/' + name;
-            // auto-select the namespace of the pod
             const pod = state.pods.find(p => p.name === name);
             if (pod) dom.k8sNamespace.value = pod.namespace;
         };
@@ -140,20 +162,28 @@ async function refreshServerList() {
 
 function renderServerList() {
     if (state.servers.length === 0) {
-        dom.serverList.innerHTML = '<div class="empty-hint">No saved servers.<br/>Connect to add one.</div>';
+        dom.serverList.innerHTML = `<div class="empty-state">
+            <div class="empty-icon">&#9881;</div>
+            <div class="empty-title">No Servers</div>
+            <div class="empty-desc">Enter connection details above and click Connect to add a server.</div>
+        </div>`;
         return;
     }
     dom.serverList.innerHTML = state.servers.map(s => {
         const sel = state.selectedServer === s.name ? ' selected' : '';
-        const conn = state.connectedServers.has(s.name) ? ' (connected)' : '';
-        const connClass = state.connectedServers.has(s.name) ? ' connected' : '';
+        const conn = state.connectedServers.has(s.name) ? ' connected' : '';
+        const icon = state.connectedServers.has(s.name) ? '&#9673;' : '&#9672;';
         return `
-        <div class="server-item${sel}${connClass}" data-server="${s.name}">
-            <div class="srv-name">${esc(s.name)}${conn}</div>
-            <div class="srv-detail">${esc(s.user)}@${esc(s.ip)}:${s.port}</div>
+        <div class="server-item${sel}${conn}" data-server="${escHtml(s.name)}">
+            <div class="srv-icon">${icon}</div>
+            <div class="srv-info">
+                <div class="srv-name">${escHtml(s.name)}</div>
+                <div class="srv-detail">${escHtml(s.user)}@${escHtml(s.ip)}:${s.port}</div>
+            </div>
+            <span class="srv-status-dot"></span>
             <div class="srv-actions">
-                <button class="btn-select" data-server="${s.name}">Select</button>
-                <button class="btn-delete" data-server="${s.name}">Delete</button>
+                <button class="btn-select" data-server="${escHtml(s.name)}">Select</button>
+                <button class="btn-delete" data-server="${escHtml(s.name)}">Delete</button>
             </div>
         </div>`;
     }).join('');
@@ -192,6 +222,7 @@ function selectServer(name) {
     updateStatus();
 }
 
+// ---- Connect / Disconnect ----
 async function connectServer() {
     const name = dom.srvName.value.trim(), ip = dom.srvIp.value.trim();
     const port = parseInt(dom.srvPort.value) || 22;
@@ -199,7 +230,7 @@ async function connectServer() {
     const keyFile = dom.srvKey.value.trim();
     if (!name || !ip || !user) { alert('Please fill in Name, IP, and User.'); return; }
 
-    dom.btnConnect.disabled = true; dom.btnConnect.textContent = 'Connecting...';
+    setLoading(dom.btnConnect, true, 'Connecting...');
     try {
         await ConnectServer(name, ip, port, user, pass, keyFile);
         state.connectedServers.add(name);
@@ -211,7 +242,7 @@ async function connectServer() {
         setStatus(`Error: ${e}`, false);
         showToast(`Connection failed: ${e}`, 'error');
     } finally {
-        dom.btnConnect.disabled = false; dom.btnConnect.textContent = 'Connect';
+        setLoading(dom.btnConnect, false, 'Connect');
     }
 }
 
@@ -223,10 +254,24 @@ async function disconnectServer() {
     setStatus('Disconnected', false); refreshServerList();
 }
 
-// ---- Log Loading (shared helpers) ----
+// ---- Helpers ----
 function getLinesInput() {
     if (state.mode === 'k8s') return parseInt(dom.k8sLines.value) || 1000;
     return parseInt(dom.logLines.value) || 1000;
+}
+
+function setLoading(btn, loading, text) {
+    btn.disabled = loading;
+    btn.classList.toggle('btn-loading', loading);
+    if (text !== undefined) btn.textContent = text;
+}
+
+function getActiveLevels() {
+    return {
+        ERROR: dom.filterError.checked,
+        WARN: dom.filterWarn.checked,
+        INFO: dom.filterInfo.checked,
+    };
 }
 
 // ---- SSH Log Loading ----
@@ -236,16 +281,23 @@ async function loadLog() {
     const lines = getLinesInput();
     if (!server || !path) { alert('Select a server and enter a log file path.'); return; }
 
-    dom.btnLoad.disabled = true; dom.btnLoad.textContent = 'Loading...';
+    setLoading(dom.btnLoad, true, 'Loading...');
     try {
         const logs = await LoadLog(server, path, lines);
-        state.currentLogs = logs || []; state.searchResults = null; state.realtimeActive = false;
+        state.currentLogs = logs || [];
+        state.searchResults = null;
+        state.realtimeActive = false;
+        state.autoScrollPaused = false;
+        dom.searchNav.classList.add('hidden');
         renderLogs(state.currentLogs, false);
-        setStatus(`Loaded: ${path}`); dom.statusMode.textContent = '';
+        setStatus(`Loaded: ${path}`);
+        dom.statusMode.textContent = '';
+        dom.statusCount.textContent = `${logs.length} lines`;
     } catch (e) {
-        setStatus(`Error: ${e}`); alert(`Load failed: ${e}`);
+        setStatus(`Error: ${e}`);
+        alert(`Load failed: ${e}`);
     } finally {
-        dom.btnLoad.disabled = false; dom.btnLoad.textContent = 'Load';
+        setLoading(dom.btnLoad, false, 'Load');
     }
 }
 
@@ -255,17 +307,24 @@ async function startRealtime() {
     const lines = getLinesInput();
     if (!server || !path) { alert('Select a server and enter a log file path.'); return; }
 
-    dom.btnRealtime.disabled = true; dom.btnRealtime.textContent = 'Starting...';
+    setLoading(dom.btnRealtime, true, 'Starting...');
     try {
         await StartRealtime(server, path, lines);
-        state.realtimeActive = true; state.searchResults = null;
+        state.realtimeActive = true;
+        state.searchResults = null;
+        state.autoScrollPaused = false;
+        dom.searchNav.classList.add('hidden');
         renderLogs(state.currentLogs, true);
-        dom.btnStop.classList.remove('hidden'); dom.btnRealtime.classList.add('hidden');
-        dom.statusMode.textContent = '[REALTIME]'; setStatus(`Streaming: ${path}`);
+        dom.btnStop.classList.remove('hidden');
+        dom.btnRealtime.classList.add('hidden');
+        dom.statusMode.textContent = 'REALTIME';
+        setStatus(`Streaming: ${path}`);
+        scrollToBottom();
     } catch (e) {
-        setStatus(`Error: ${e}`); alert(`Realtime failed: ${e}`);
+        setStatus(`Error: ${e}`);
+        alert(`Realtime failed: ${e}`);
     } finally {
-        dom.btnRealtime.disabled = false; dom.btnRealtime.textContent = 'Realtime';
+        setLoading(dom.btnRealtime, false, 'Realtime');
     }
 }
 
@@ -277,16 +336,23 @@ async function loadK8sLogs() {
     const lines = getLinesInput();
     if (!label) { alert('Enter a label selector or pod name.'); return; }
 
-    dom.btnK8sLoad.disabled = true; dom.btnK8sLoad.textContent = 'Loading...';
+    setLoading(dom.btnK8sLoad, true, 'Loading...');
     try {
         const logs = await LoadK8sLogs(ns, label, container, lines);
-        state.currentLogs = logs || []; state.searchResults = null; state.realtimeActive = false;
+        state.currentLogs = logs || [];
+        state.searchResults = null;
+        state.realtimeActive = false;
+        state.autoScrollPaused = false;
+        dom.searchNav.classList.add('hidden');
         renderLogs(state.currentLogs, false);
-        setStatus(`Loaded: ${label}${ns ? ' in ' + ns : ''}`); dom.statusMode.textContent = '';
+        setStatus(`Loaded: ${label}${ns ? ' in ' + ns : ''}`);
+        dom.statusMode.textContent = '';
+        dom.statusCount.textContent = `${logs.length} lines`;
     } catch (e) {
-        setStatus(`Error: ${e}`); alert(`Load failed: ${e}`);
+        setStatus(`Error: ${e}`);
+        alert(`Load failed: ${e}`);
     } finally {
-        dom.btnK8sLoad.disabled = false; dom.btnK8sLoad.textContent = 'Load';
+        setLoading(dom.btnK8sLoad, false, 'Load');
     }
 }
 
@@ -297,23 +363,32 @@ async function startK8sRealtime() {
     const lines = getLinesInput();
     if (!label) { alert('Enter a label selector or pod name.'); return; }
 
-    dom.btnK8sRealtime.disabled = true; dom.btnK8sRealtime.textContent = 'Starting...';
+    setLoading(dom.btnK8sRealtime, true, 'Starting...');
     try {
         await StartK8sRealtime(ns, label, container, lines);
-        state.realtimeActive = true; state.searchResults = null;
+        state.realtimeActive = true;
+        state.searchResults = null;
+        state.autoScrollPaused = false;
+        dom.searchNav.classList.add('hidden');
         renderLogs(state.currentLogs, true);
-        dom.btnStop.classList.remove('hidden'); dom.btnK8sRealtime.classList.add('hidden');
-        dom.statusMode.textContent = '[REALTIME]'; setStatus(`Streaming: ${label}${ns ? ' in ' + ns : ''}`);
+        dom.btnStop.classList.remove('hidden');
+        dom.btnK8sRealtime.classList.add('hidden');
+        dom.statusMode.textContent = 'REALTIME';
+        setStatus(`Streaming: ${label}${ns ? ' in ' + ns : ''}`);
+        scrollToBottom();
     } catch (e) {
-        setStatus(`Error: ${e}`); alert(`Realtime failed: ${e}`);
+        setStatus(`Error: ${e}`);
+        alert(`Realtime failed: ${e}`);
     } finally {
-        dom.btnK8sRealtime.disabled = false; dom.btnK8sRealtime.textContent = 'Realtime';
+        setLoading(dom.btnK8sRealtime, false, 'Realtime');
     }
 }
 
 async function stopRealtime() {
     try { await StopRealtime(); } catch (e) { /* ignore */ }
     state.realtimeActive = false;
+    state.autoScrollPaused = false;
+    hideFollowIndicator();
     dom.btnStop.classList.add('hidden');
     dom.btnRealtime.classList.remove('hidden');
     dom.btnK8sRealtime.classList.remove('hidden');
@@ -321,35 +396,96 @@ async function stopRealtime() {
     setStatus('Stopped');
 }
 
+// ---- Auto-scroll ----
+function scrollToBottom() {
+    dom.logViewer.scrollTop = dom.logViewer.scrollHeight;
+}
+
+function showFollowIndicator() {
+    dom.followIndicator.classList.remove('hidden');
+}
+
+function hideFollowIndicator() {
+    dom.followIndicator.classList.add('hidden');
+}
+
+function onLogViewerScroll() {
+    if (!state.realtimeActive) return;
+    const threshold = 50;
+    const dist = dom.logViewer.scrollHeight - dom.logViewer.scrollTop - dom.logViewer.clientHeight;
+    if (dist > threshold && !state.autoScrollPaused) {
+        state.autoScrollPaused = true;
+        showFollowIndicator();
+    }
+    if (dist <= threshold && state.autoScrollPaused) {
+        state.autoScrollPaused = false;
+        hideFollowIndicator();
+    }
+}
+
+function resumeFollow() {
+    state.autoScrollPaused = false;
+    hideFollowIndicator();
+    scrollToBottom();
+}
+
 // ---- Search ----
 function doSearch() {
     const keyword = dom.searchInput.value.trim();
-    if (!keyword) { state.searchResults = null; renderLogs(state.currentLogs, state.realtimeActive); return; }
+    if (!keyword) {
+        state.searchResults = null;
+        state.searchMatchElements = [];
+        dom.searchNav.classList.add('hidden');
+        renderLogs(state.currentLogs, state.realtimeActive);
+        return;
+    }
     SearchLog(keyword, dom.searchCase.checked).then(results => {
         state.searchResults = results || [];
+        state.searchMatchIndex = 0;
         renderSearchResults();
     }).catch(e => console.error(e));
 }
 
+function navigateSearch(direction) {
+    const total = state.searchMatchElements.length;
+    if (total === 0) return;
+    state.searchMatchElements[state.searchMatchIndex]?.classList.remove('search-current');
+    state.searchMatchIndex = (state.searchMatchIndex + direction + total) % total;
+    const el = state.searchMatchElements[state.searchMatchIndex];
+    el.classList.add('search-current');
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    updateSearchNavText();
+}
+
+function updateSearchNavText() {
+    const total = state.searchMatchElements.length;
+    dom.searchNavText.textContent = total > 0 ? `${state.searchMatchIndex + 1}/${total}` : '0/0';
+}
+
 function renderSearchResults() {
+    dom.searchNav.classList.remove('hidden');
+    state.searchMatchElements = [];
+
     if (!state.searchResults || state.searchResults.length === 0) {
-        dom.logViewer.innerHTML = '<div class="empty-hint">No matches found.</div>';
-        updateLineCount(); return;
+        dom.logViewer.innerHTML = `<div class="empty-state">
+            <div class="empty-icon">&#8981;</div>
+            <div class="empty-title">No Matches</div>
+            <div class="empty-desc">Try a different keyword or adjust case sensitivity.</div>
+        </div>`;
+        dom.statusCount.textContent = '0 results';
+        dom.searchNavText.textContent = '0/0';
+        return;
     }
 
-    const activeLevels = {
-        ERROR: dom.filterError.checked, WARN: dom.filterWarn.checked, INFO: dom.filterInfo.checked,
-    };
-
+    const levels = getActiveLevels();
     let html = '', lastLineNum = -1;
-    for (const r of state.searchResults) {
-        let levelMatch = true;
-        if (!activeLevels.ERROR && r.content.includes('ERROR')) levelMatch = false;
-        if (!activeLevels.WARN && r.content.includes('WARN')) levelMatch = false;
-        if (!activeLevels.INFO && r.content.includes('INFO')) levelMatch = false;
-        if (!levelMatch) continue;
 
-        if (r.before && r.LineNum - 1 > lastLineNum + 1) html += '<div class="context-separator">...</div>';
+    for (const r of state.searchResults) {
+        if (!passLevelFilter(r.content, levels)) continue;
+
+        if (r.before && r.LineNum - 1 > lastLineNum + 1) {
+            html += '<div class="context-separator">...</div>';
+        }
 
         if (r.before) {
             const beforeLines = r.before.split('\n');
@@ -357,67 +493,110 @@ function renderSearchResults() {
                 html += buildLogLine(r.LineNum - beforeLines.length + j, beforeLines[j], '', false);
             }
         }
-        html += buildLogLine(r.LineNum, r.Content, keywordHighlight(r.Content), true);
+        html += buildLogLine(r.LineNum - 1, r.content, keywordHighlight(r.content), true);
         if (r.after) {
             const afterLines = r.after.split('\n');
             for (let j = 0; j < afterLines.length; j++) {
-                html += buildLogLine(r.LineNum + 1 + j, afterLines[j], '', false);
+                html += buildLogLine(r.LineNum + j, afterLines[j], '', false);
             }
         }
         lastLineNum = r.LineNum + (r.after ? r.after.split('\n').length : 0);
     }
 
     dom.logViewer.innerHTML = html;
-    updateLineCount();
-    updateStatusLine(`Showing ${state.searchResults.length} results`);
+
+    // Collect search-match elements
+    state.searchMatchElements = Array.from(dom.logViewer.querySelectorAll('.log-line.search-match'));
+    updateSearchNavText();
+    dom.statusCount.textContent = `Found ${state.searchResults.length} results`;
+
+    // Highlight first match
+    if (state.searchMatchElements.length > 0) {
+        state.searchMatchIndex = 0;
+        state.searchMatchElements[0].classList.add('search-current');
+        state.searchMatchElements[0].scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
 }
 
+// ---- Log Rendering ----
 function renderLogs(lines, autoScroll) {
     if (state.searchResults && !autoScroll) { renderSearchResults(); return; }
 
-    const activeLevels = {
-        ERROR: dom.filterError.checked, WARN: dom.filterWarn.checked, INFO: dom.filterInfo.checked,
-    };
-
+    const levels = getActiveLevels();
     let html = '';
     for (let i = 0; i < lines.length; i++) {
-        if (!passLevelFilter(lines[i], activeLevels)) continue;
-        html += buildLogLine(i + 1, lines[i], '', false);
+        if (!passLevelFilter(lines[i], levels)) continue;
+        html += buildLogLine(i, lines[i], '', false);
     }
-    dom.logViewer.innerHTML = html || '<div class="empty-hint">No log content to display.</div>';
-    if (autoScroll) requestAnimationFrame(() => { dom.logViewer.scrollTop = dom.logViewer.scrollHeight; });
-    updateLineCount();
+
+    dom.logViewer.innerHTML = html || `<div class="empty-state">
+        <div class="empty-icon">&#9776;</div>
+        <div class="empty-title">No Log Content</div>
+        <div class="empty-desc">All lines are filtered out or the log is empty.</div>
+    </div>`;
+
+    if (autoScroll && !state.autoScrollPaused) {
+        requestAnimationFrame(() => scrollToBottom());
+    }
+    dom.statusCount.textContent = `${lines.length} lines`;
 }
 
 function buildLogLine(lineNum, content, highlighted, isMatch) {
     const cls = getLevelClass(content) + (isMatch ? ' search-match' : '');
-    return `<div class="log-line${cls}"><span class="line-num">${lineNum}</span><span class="line-content">${highlighted || esc(content)}</span></div>`;
+    const display = highlighted || highlightTimestamp(escHtml(content));
+    return `<div class="log-line${cls}"><span class="line-num">${lineNum + 1}</span><span class="line-content">${display}</span></div>`;
 }
 
 function getLevelClass(line) {
-    if (line.includes('ERROR') || line.includes('FATAL')) return ' error';
-    if (line.includes('WARN')) return ' warn';
-    if (line.includes('INFO')) return ' info';
+    if (line.includes('ERROR') || line.includes('FATAL') || line.includes('error') || line.includes('fatal')) return ' error';
+    if (line.includes('WARN') || line.includes('WARNING') || line.includes('warn') || line.includes('warning')) return ' warn';
+    if (line.includes('INFO') || line.includes('info')) return ' info';
+    if (line.includes('DEBUG') || line.includes('debug')) return ' debug';
     return '';
 }
 
 function passLevelFilter(line, levels) {
-    if (line.includes('ERROR') || line.includes('FATAL')) return levels.ERROR;
-    if (line.includes('WARN')) return levels.WARN;
-    if (line.includes('INFO')) return levels.INFO;
+    const upper = line.toUpperCase();
+    if (upper.includes('ERROR') || upper.includes('FATAL')) return levels.ERROR;
+    if (upper.includes('WARN') || upper.includes('WARNING')) return levels.WARN;
+    if (upper.includes('INFO')) return levels.INFO;
     return true;
+}
+
+function highlightTimestamp(html) {
+    const tsPattern = /^(\d{4}[-\/]\d{2}[-\/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/;
+    const bracketPattern = /^(\[\d{4}[-\/]\d{2}[-\/]\d{2}[T ]\d{2}:\d{2}:\d{2}[^\]]*\])/;
+    const shortPattern = /^(\d{2}:\d{2}:\d{2}(?:\.\d+)?)/;
+
+    let match = html.match(tsPattern) || html.match(bracketPattern) || html.match(shortPattern);
+    if (match) {
+        return `<span class="timestamp">${match[1]}</span>${html.slice(match[1].length)}`;
+    }
+    return html;
 }
 
 function keywordHighlight(line) {
     const keyword = dom.searchInput.value.trim();
-    if (!keyword) return esc(line);
+    if (!keyword) return escHtml(line);
     const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(${escaped})`, dom.searchCase.checked ? 'g' : 'gi');
-    return esc(line).replace(re, '<span class="highlight">$1</span>');
+    return escHtml(line).replace(re, '<span class="highlight">$1</span>');
 }
 
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function escHtml(s) {
+    const d = document.createElement('div');
+    d.textContent = s;
+    return d.innerHTML;
+}
 
+// ---- Word Wrap ----
+function toggleWrap() {
+    state.wrapEnabled = !state.wrapEnabled;
+    dom.logViewer.classList.toggle('wrap-lines', state.wrapEnabled);
+    dom.btnWrap.classList.toggle('active', state.wrapEnabled);
+}
+
+// ---- Toast ----
 function showToast(msg, type) {
     const t = dom.toast;
     t.textContent = msg;
@@ -426,12 +605,12 @@ function showToast(msg, type) {
     t._timer = setTimeout(() => { t.className = type; }, 2500);
 }
 
-function updateLineCount() { dom.statusCount.textContent = `${state.currentLogs.length} lines`; }
-function updateStatusLine(msg) { dom.statusCount.textContent = msg; }
+// ---- Status ----
 function setStatus(text, connected) {
     dom.statusText.textContent = text;
     dom.statusText.classList.toggle('connected', !!connected);
 }
+
 function updateStatus() {
     const con = state.connectedServers.has(state.selectedServer);
     if (state.selectedServer) {
@@ -446,25 +625,97 @@ function setupEvents() {
     EventsOn('log:newline', (line) => {
         state.currentLogs.push(line);
         if (state.currentLogs.length > 5000) state.currentLogs = state.currentLogs.slice(-5000);
+
         if (!state.searchResults || !dom.searchInput.value.trim()) {
-            const activeLevels = {
-                ERROR: dom.filterError.checked, WARN: dom.filterWarn.checked, INFO: dom.filterInfo.checked,
-            };
-            if (passLevelFilter(line, activeLevels)) {
+            if (passLevelFilter(line, getActiveLevels())) {
                 const el = document.createElement('div');
                 el.className = 'log-line' + getLevelClass(line);
-                el.innerHTML = `<span class="line-num">${state.currentLogs.length}</span><span class="line-content">${esc(line)}</span>`;
+                el.innerHTML = `<span class="line-num">${state.currentLogs.length}</span><span class="line-content">${highlightTimestamp(escHtml(line))}</span>`;
                 dom.logViewer.appendChild(el);
-                requestAnimationFrame(() => { dom.logViewer.scrollTop = dom.logViewer.scrollHeight; });
+                if (!state.autoScrollPaused) {
+                    requestAnimationFrame(() => scrollToBottom());
+                }
             }
         }
-        updateLineCount();
+        dom.statusCount.textContent = `${state.currentLogs.length} lines`;
     });
-    EventsOn('realtime:started', () => { dom.statusMode.textContent = '[REALTIME]'; });
-    EventsOn('realtime:stopped', () => { dom.statusMode.textContent = ''; });
+
+    EventsOn('realtime:started', () => {
+        dom.statusMode.textContent = 'REALTIME';
+    });
+
+    EventsOn('realtime:stopped', () => {
+        dom.statusMode.textContent = '';
+        hideFollowIndicator();
+    });
 }
 
-// ---- Event Bindings ----
+// ---- Keyboard Shortcuts ----
+function setupKeyboard() {
+    document.addEventListener('keydown', (e) => {
+        // F3 / Shift+F3: search navigation
+        if (e.key === 'F3') {
+            e.preventDefault();
+            navigateSearch(e.shiftKey ? -1 : 1);
+            return;
+        }
+
+        // Escape: stop realtime or clear search
+        if (e.key === 'Escape') {
+            if (state.realtimeActive) { stopRealtime(); return; }
+            if (dom.searchInput.value) { dom.searchInput.value = ''; doSearch(); }
+            return;
+        }
+
+        // Ctrl/Meta shortcuts
+        if (e.ctrlKey || e.metaKey) {
+            switch (e.key.toLowerCase()) {
+                case 'f':
+                    e.preventDefault();
+                    dom.searchInput.focus();
+                    dom.searchInput.select();
+                    break;
+                case 'enter':
+                    e.preventDefault();
+                    if (state.mode === 'k8s') loadK8sLogs();
+                    else loadLog();
+                    break;
+                case 'r':
+                    e.preventDefault();
+                    if (state.mode === 'k8s') startK8sRealtime();
+                    else startRealtime();
+                    break;
+                case 's':
+                    e.preventDefault();
+                    if (state.realtimeActive) stopRealtime();
+                    break;
+            }
+        }
+    });
+}
+
+// ---- Click-to-Select Line ----
+function setupLogClick() {
+    dom.logViewer.addEventListener('click', (e) => {
+        const line = e.target.closest('.log-line');
+        if (!line) return;
+        const content = line.querySelector('.line-content');
+        if (content) {
+            const range = document.createRange();
+            range.selectNodeContents(content);
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }
+    });
+}
+
+// ---- Scroll Detection for Auto-follow ----
+function setupScrollDetection() {
+    dom.logViewer.addEventListener('scroll', onLogViewerScroll);
+}
+
+// ---- UI Bindings ----
 function setupUI() {
     dom.tabSsh.onclick = () => switchMode('ssh');
     dom.tabK8s.onclick = () => switchMode('k8s');
@@ -480,18 +731,30 @@ function setupUI() {
     dom.btnK8sRealtime.onclick = startK8sRealtime;
     dom.btnRefreshNs.onclick = loadNamespaces;
     dom.btnRefreshPods.onclick = loadPods;
-    dom.k8sNamespace.onchange = () => { /* user can re-list pods on demand */ };
 
     dom.btnClear.onclick = async () => {
         await ClearLogs();
-        state.currentLogs = []; state.searchResults = null;
-        dom.logViewer.innerHTML = '<div class="empty-hint">Cleared.</div>';
-        updateLineCount();
+        state.currentLogs = [];
+        state.searchResults = null;
+        state.searchMatchElements = [];
+        state.autoScrollPaused = false;
+        dom.searchNav.classList.add('hidden');
+        dom.logViewer.innerHTML = `<div class="empty-state">
+            <div class="empty-icon">&#9776;</div>
+            <div class="empty-title">Cleared</div>
+            <div class="empty-desc">Log buffer is empty. Load or start realtime to begin.</div>
+        </div>`;
+        dom.statusCount.textContent = '0 lines';
     };
+
     dom.btnExport.onclick = async () => {
-        try { await ExportLogs(); setStatus('Export complete'); }
+        try { await ExportLogs(); showToast('Export complete', 'success'); }
         catch (e) { if (e !== '') alert(`Export failed: ${e}`); }
     };
+
+    dom.btnSearchPrev.onclick = () => navigateSearch(-1);
+    dom.btnSearchNext.onclick = () => navigateSearch(1);
+    dom.btnWrap.onclick = toggleWrap;
 
     dom.searchInput.oninput = doSearch;
     dom.searchCase.onchange = doSearch;
@@ -507,13 +770,30 @@ function setupUI() {
     dom.logPath.onkeydown = (e) => { if (e.key === 'Enter') loadLog(); };
     dom.k8sLabel.onkeydown = (e) => { if (e.key === 'Enter') loadK8sLogs(); };
     dom.searchInput.onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
+
     dom.btnStop.classList.add('hidden');
 }
 
+// ---- Follow Indicator ----
+function createFollowIndicator() {
+    const el = document.createElement('div');
+    el.id = 'follow-indicator';
+    el.className = 'hidden';
+    el.textContent = 'Click to follow';
+    el.onclick = resumeFollow;
+    dom.logContainer.appendChild(el);
+    dom.followIndicator = el;
+}
+
+// ---- Init ----
 function init() {
+    createFollowIndicator();
     setupUI();
     setupEvents();
-    // Default to K8s mode
+    setupKeyboard();
+    setupLogClick();
+    setupScrollDetection();
     switchMode('k8s');
 }
+
 document.addEventListener('DOMContentLoaded', init);

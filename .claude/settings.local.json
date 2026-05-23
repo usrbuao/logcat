@@ -5,7 +5,9 @@
       "Bash(go build *)",
       "Bash(npm install *)",
       "Bash(npm run *)",
-      "Bash(wails build *)"
+      "Bash(wails build *)",
+      "Bash(kubectl version *)",
+      "Bash(powershell *)"
     ]
   }
 }
